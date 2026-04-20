@@ -1565,7 +1565,7 @@ def set_torch_symm_mem_all_reduce(enable: bool):
 
 
 _DEVICE_TO_DISTRIBUTED_BACKEND = {
-    "cuda": "nccl",
+    "cuda": "mooncake",
     "xpu": "xccl",
     "hpu": "hccl",
     "cpu": "gloo",
