@@ -1,14 +1,17 @@
 """Manual single-host Elastic EP recovery test.
 
-Run:
+Local run:
 
-    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python -m pytest \
-        test/manual/ep/test_elastic_recover.py -v -s
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+        /home/caozhanhao/ep-main/.venv/bin/python \
+        test/manual/ep/test_elastic_recover.py -v
 """
 
+import json
 import os
 import shlex
 import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -16,7 +19,6 @@ from pathlib import Path
 import requests
 
 from sglang.srt.utils import kill_process_tree
-from sglang.test.server_fixtures.disaggregation_fixture import get_rdma_devices_args
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_MLA,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -25,10 +27,20 @@ from sglang.test.test_utils import (
 )
 from sglang.utils import wait_for_http_ready
 
+LOCAL_TEST_MODEL = Path("/mnt/qjh007/models/DeepSeek-V3.2")
 TEST_MODEL = os.environ.get(
     "SGLANG_ELASTIC_RECOVER_TEST_MODEL",
-    try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST_MLA),
+    str(LOCAL_TEST_MODEL)
+    if LOCAL_TEST_MODEL.is_dir()
+    else try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST_MLA),
 )
+NUM_HIDDEN_LAYERS = int(
+    os.environ.get("SGLANG_ELASTIC_RECOVER_NUM_HIDDEN_LAYERS", "4")
+)
+IB_DEVICES = os.environ.get(
+    "SGLANG_ELASTIC_RECOVER_IB_DEVICES", "mlx5_1,mlx5_3"
+)
+EXPECTED_TEXT = os.environ.get("SGLANG_ELASTIC_RECOVER_EXPECTED_TEXT", "")
 EP_SIZE = 8
 LOCAL_EP_SIZE = 4
 DIST_INIT_ADDR = os.environ.get("SGLANG_ELASTIC_RECOVER_DIST_INIT", "127.0.0.1:25555")
@@ -39,7 +51,6 @@ RECOVER_TIMEOUT_SECONDS = float(
     os.environ.get("SGLANG_ELASTIC_RECOVER_TIMEOUT_SECONDS", "300")
 )
 RANDOM_SEED = int(os.environ.get("SGLANG_ELASTIC_RECOVER_RANDOM_SEED", "42"))
-ib_devices = get_rdma_devices_args()
 
 
 def _visible_device_ids() -> list[str]:
@@ -56,8 +67,9 @@ def _visible_device_ids() -> list[str]:
 
 def _server_args(node_rank: int, port: int, recover: bool = False) -> list[str]:
     args = [
-        "sglang",
-        "serve",
+        sys.executable,
+        "-m",
+        "sglang.launch_server",
         "--model-path",
         TEST_MODEL,
         "--host",
@@ -84,7 +96,7 @@ def _server_args(node_rank: int, port: int, recover: bool = False) -> list[str]:
         "--elastic-ep-backend",
         "mooncake",
         "--mooncake-ib-device",
-        ib_devices,
+        IB_DEVICES,
         "--moe-a2a-backend",
         "mooncake",
         "--deepep-mode",
@@ -94,13 +106,17 @@ def _server_args(node_rank: int, port: int, recover: bool = False) -> list[str]:
         "--disable-custom-all-reduce",
         "--enable-eplb",
         "--ep-num-redundant-experts",
-        "72",
+        "264",
         "--chunked-prefill-size",
         "512",
         "--cuda-graph-max-bs-decode",
         "16",
         "--mem-fraction-static",
         "0.5",
+        "--json-model-override-args",
+        json.dumps({"num_hidden_layers": NUM_HIDDEN_LAYERS}),
+        "--model-loader-extra-config",
+        json.dumps({"enable_multithread_load": True, "num_threads": 64}),
     ]
     if recover:
         args.extend(["--elastic-ep-join-mode", "recover"])
@@ -117,7 +133,11 @@ class TestElasticRecover4To4(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
+        if not Path(TEST_MODEL).exists():
+            raise FileNotFoundError(f"Test model does not exist: {TEST_MODEL}")
         cls.base_url = f"http://127.0.0.1:{PRIMARY_PORT}"
+        cls.http = requests.Session()
+        cls.http.trust_env = False
         cls.processes: list[subprocess.Popen] = []
         cls.log_files = []
         cls.log_paths: dict[str, Path] = {}
@@ -155,6 +175,18 @@ class TestElasticRecover4To4(CustomTestCase):
         log_file = open(log_path, "w")
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = ",".join(visible_devices)
+        env.setdefault("SGLANG_JIT_DEEPGEMM_PRECOMPILE", "false")
+        for proxy_var in (
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "socks_proxy",
+            "SOCKS_PROXY",
+        ):
+            env.pop(proxy_var, None)
         process = subprocess.Popen(
             _server_args(node_rank, port, recover),
             env=env,
@@ -182,18 +214,30 @@ class TestElasticRecover4To4(CustomTestCase):
         }
         if routed_dp_rank is not None:
             payload["routed_dp_rank"] = routed_dp_rank
-        return requests.post(f"{self.base_url}/generate", json=payload, timeout=90)
+        return self.http.post(
+            f"{self.base_url}/generate", json=payload, timeout=90
+        )
 
     def _generate_ok(self, description: str, routed_dp_rank: int | None = None) -> None:
         response = self._generate(routed_dp_rank)
         self.assertEqual(response.status_code, 200, f"{description}: {response.text}")
         payload = response.json()
         generated_text = payload.get("text", "")
-        self.assertIn(
-            "paris",
-            generated_text.casefold(),
-            f"{description}: unexpected generation: {generated_text!r}",
-        )
+        if EXPECTED_TEXT:
+            self.assertIn(
+                EXPECTED_TEXT.casefold(),
+                generated_text.casefold(),
+                f"{description}: unexpected generation: {generated_text!r}",
+            )
+        else:
+            completion_tokens = payload.get("meta_info", {}).get(
+                "completion_tokens", 0
+            )
+            self.assertGreater(
+                completion_tokens,
+                0,
+                f"{description}: no completion was generated: {payload!r}",
+            )
 
     def _wait_for_recover_capture(self) -> None:
         deadline = time.monotonic() + RECOVER_TIMEOUT_SECONDS

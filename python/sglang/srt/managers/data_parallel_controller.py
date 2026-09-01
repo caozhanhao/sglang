@@ -99,6 +99,42 @@ class LoadBalanceMethod(Enum):
             raise ValueError(f"Invalid load balance method: {method}") from exc
 
 
+def _project_active_rank_status_to_workers(
+    status: List[bool],
+    *,
+    launch_dp_size: int,
+    max_dp_size: int,
+    tp_size: int,
+) -> Optional[List[bool]]:
+    """Normalize an active-rank bitmap to the DPC worker topology.
+
+    The scheduler publishes the elastic EP bitmap in global TP-rank space,
+    while the DPC owns one worker socket per attention-DP group. In hybrid
+    DP+TP, ranks for each DP group are contiguous and the worker is healthy
+    only while every rank in that group is healthy. A bitmap that is already
+    in worker space is returned unchanged.
+    """
+    if len(status) == max_dp_size:
+        return [bool(active) for active in status]
+
+    if launch_dp_size <= 0 or tp_size % launch_dp_size != 0:
+        return None
+
+    ranks_per_worker = tp_size // launch_dp_size
+    expected_rank_status_size = max_dp_size * ranks_per_worker
+    if ranks_per_worker <= 1 or len(status) != expected_rank_status_size:
+        return None
+
+    return [
+        all(
+            status[
+                worker * ranks_per_worker : (worker + 1) * ranks_per_worker
+            ]
+        )
+        for worker in range(max_dp_size)
+    ]
+
+
 class DPBudget:
     def __init__(self, dp_size: int):
         self.dp_size = dp_size
@@ -239,16 +275,25 @@ class DataParallelController:
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
         if get_exec().moe.elastic_ep_backend is not None:
-            if len(ranks.status) != self.max_dp_size:
+            worker_status = _project_active_rank_status_to_workers(
+                ranks.status,
+                launch_dp_size=self.launch_dp_size,
+                max_dp_size=self.max_dp_size,
+                tp_size=self.server_args.tp_size,
+            )
+            if worker_status is None:
                 logger.warning(
-                    "[Elastic EP][DPC] active rank status len=%d != max_dp_size=%d; "
-                    "ignoring update",
+                    "[Elastic EP][DPC] cannot map active rank status len=%d to "
+                    "max_dp_size=%d (launch_dp_size=%d, tp_size=%d); ignoring "
+                    "update",
                     len(ranks.status),
                     self.max_dp_size,
+                    self.launch_dp_size,
+                    self.server_args.tp_size,
                 )
                 return
             self.status = [
-                self.dp_active[i] and bool(ranks.status[i])
+                self.dp_active[i] and worker_status[i]
                 for i in range(self.max_dp_size)
             ]
             self._refresh_active_workers()

@@ -2732,6 +2732,7 @@ def initialize_model_parallel(
             backend,
             use_custom_allreduce=False,
             group_name="self_pp",
+            rank_offset=rank_offset,
         )
 
     get_parallel().stamp_derived_widths(**derived_widths)
